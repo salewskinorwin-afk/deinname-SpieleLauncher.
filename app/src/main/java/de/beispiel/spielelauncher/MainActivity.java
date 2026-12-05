@@ -6,19 +6,22 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -32,12 +35,16 @@ public class MainActivity extends Activity {
     private static final String[] KEYS = {"spiele", "emulatoren"};
     private static final String[] TITLES = {"Spiele", "Emulatoren"};
 
+    private static final int ACCENT = Color.rgb(108, 77, 246);
+
     private SharedPreferences prefs;
     private final List<App> shown = new ArrayList<>();
-    private final Button[] tabs = new Button[2];
     private int tab = 0;
-    private GridView grid;
-    private TextView empty;
+    private int current = 0;
+    private boolean inList = false;
+    private ListView list;
+    private ImageView previewIcon;
+    private TextView previewName;
 
     private static class App {
         final String pkg, name;
@@ -48,64 +55,160 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
-        if (state != null) tab = state.getInt("tab");
+        if (state != null) {
+            tab = state.getInt("tab");
+            inList = state.getBoolean("inList");
+            current = state.getInt("current");
+        }
+    }
 
+    // Startseite: Kategorie wählen
+    private void showHome() {
+        inList = false;
+        list = null;
+        LinearLayout root = screen();
+        root.addView(text("SPIELE LAUNCHER", 18, ACCENT));
+
+        LinearLayout row = new LinearLayout(this);
+        View focus = null;
+        for (int i = 0; i < 2; i++) {
+            final int index = i;
+            tab = i;
+            int count = 0;
+            Set<String> set = saved();
+            for (App app : installedApps()) if (set.contains(app.pkg)) count++;
+            Button card = button(TITLES[i] + "\n" + count + " Einträge", v -> {
+                tab = index;
+                current = 0;
+                showList();
+            });
+            card.setTextSize(28);
+            card.setTextColor(Color.WHITE);
+            card.setBackground(cardBackground());
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
+            params.setMargins(dp(16), dp(24), dp(16), dp(24));
+            row.addView(card, params);
+            if (i == 0) focus = card;
+        }
+        root.addView(row, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(button("APK installieren", v -> pickApk()));
+        setContentView(root);
+        focus.requestFocus();
+    }
+
+    // Liste links, Vorschau rechts
+    private void showList() {
+        inList = true;
+        LinearLayout root = screen();
+        root.addView(text(TITLES[tab].toUpperCase(), 24, ACCENT));
+
+        LinearLayout middle = new LinearLayout(this);
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((p, v, pos, id) -> {
+            if (pos == current) launch(shown.get(pos));
+            else select(pos);
+        });
+        list.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (pos != current) select(pos);
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        list.setOnItemLongClickListener((p, v, pos, id) -> { confirmRemove(shown.get(pos)); return true; });
+        middle.addView(list, new LinearLayout.LayoutParams(0, -1, 1));
+
+        LinearLayout preview = new LinearLayout(this);
+        preview.setOrientation(LinearLayout.VERTICAL);
+        preview.setGravity(Gravity.CENTER);
+        previewIcon = new ImageView(this);
+        preview.addView(previewIcon, new LinearLayout.LayoutParams(dp(144), dp(144)));
+        previewName = text("", 22, Color.WHITE);
+        preview.addView(previewName);
+        middle.addView(preview, new LinearLayout.LayoutParams(0, -1, 1));
+        root.addView(middle, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.addView(button("Zurück", v -> showHome()), new LinearLayout.LayoutParams(0, -2, 1));
+        bottom.addView(button("Hinzufügen", v -> showAddDialog()), new LinearLayout.LayoutParams(0, -2, 1));
+        bottom.addView(button("APK installieren", v -> pickApk()), new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(bottom);
+        setContentView(root);
+        refresh();
+        list.requestFocus();
+        list.setSelection(current);
+    }
+
+    private LinearLayout screen() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(18, 18, 28));
-        root.setPadding(dp(12), dp(12), dp(12), dp(12));
+        root.setPadding(dp(24), dp(12), dp(24), dp(12));
+        return root;
+    }
 
-        LinearLayout tabRow = new LinearLayout(this);
-        for (int i = 0; i < 2; i++) {
-            final int index = i;
-            tabs[i] = button(TITLES[i], v -> { tab = index; refresh(); });
-            tabRow.addView(tabs[i], new LinearLayout.LayoutParams(0, dp(52), 1));
+    private TextView text(String value, int size, int color) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setGravity(Gravity.CENTER);
+        return view;
+    }
+
+    private StateListDrawable cardBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, new ColorDrawable(ACCENT));
+        states.addState(new int[]{android.R.attr.state_pressed}, new ColorDrawable(ACCENT));
+        states.addState(new int[]{}, new ColorDrawable(Color.rgb(36, 36, 54)));
+        return states;
+    }
+
+    private void select(int position) {
+        current = position;
+        updatePreview();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void updatePreview() {
+        if (shown.isEmpty()) {
+            previewIcon.setImageDrawable(null);
+            previewName.setText("Noch nichts hier.\nTippe auf \"Hinzufügen\".");
+            return;
         }
-        root.addView(tabRow);
+        App app = shown.get(current);
+        previewIcon.setImageDrawable(iconOf(app));
+        previewName.setText(app.name);
+    }
 
-        empty = new TextView(this);
-        empty.setText("Noch nichts hier.\nTippe unten auf \"Hinzufügen\".");
-        empty.setTextColor(Color.LTGRAY);
-        empty.setGravity(Gravity.CENTER);
-        root.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1));
+    private Drawable iconOf(App app) {
+        try {
+            return getPackageManager().getApplicationIcon(app.pkg);
+        } catch (PackageManager.NameNotFoundException e) {
+            return getDrawable(R.drawable.icon);
+        }
+    }
 
-        grid = new GridView(this);
-        grid.setNumColumns(GridView.AUTO_FIT);
-        grid.setColumnWidth(dp(100));
-        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        grid.setVerticalSpacing(dp(16));
-        grid.setPadding(0, dp(16), 0, dp(16));
-        grid.setAdapter(adapter);
-        grid.setOnItemClickListener((p, v, pos, id) -> launch(shown.get(pos)));
-        grid.setOnItemLongClickListener((p, v, pos, id) -> { confirmRemove(shown.get(pos)); return true; });
-        root.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.addView(button("Hinzufügen", v -> showAddDialog()),
-                new LinearLayout.LayoutParams(0, dp(56), 1));
-        bottom.addView(button("APK installieren", v -> pickApk()),
-                new LinearLayout.LayoutParams(0, dp(56), 1));
-        root.addView(bottom);
-
-        setContentView(root);
+    @Override
+    public void onBackPressed() {
+        if (inList) showHome();
+        else super.onBackPressed();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("tab", tab);
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration config) {
-        super.onConfigurationChanged(config);
-        adapter.notifyDataSetChanged();
+        out.putBoolean("inList", inList);
+        out.putInt("current", current);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        refresh();
+        if (inList) showList();
+        else showHome();
     }
 
     private Button button(String text, View.OnClickListener listener) {
@@ -150,10 +253,9 @@ public class MainActivity extends Activity {
         for (App app : installedApps()) {
             if (set.contains(app.pkg)) shown.add(app);
         }
-        for (int i = 0; i < 2; i++) tabs[i].setAlpha(i == tab ? 1f : 0.45f);
-        empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
-        grid.setVisibility(shown.isEmpty() ? View.GONE : View.VISIBLE);
+        current = Math.max(0, Math.min(current, shown.size() - 1));
         adapter.notifyDataSetChanged();
+        updatePreview();
     }
 
     private void showAddDialog() {
@@ -238,26 +340,13 @@ public class MainActivity extends Activity {
 
         @Override
         public View getView(int position, View old, ViewGroup parent) {
-            App app = shown.get(position);
-            LinearLayout cell = new LinearLayout(MainActivity.this);
-            cell.setOrientation(LinearLayout.VERTICAL);
-            cell.setGravity(Gravity.CENTER_HORIZONTAL);
-
-            ImageView icon = new ImageView(MainActivity.this);
-            try {
-                icon.setImageDrawable(getPackageManager().getApplicationIcon(app.pkg));
-            } catch (PackageManager.NameNotFoundException e) {
-                icon.setImageResource(R.drawable.icon);
-            }
-            cell.addView(icon, new LinearLayout.LayoutParams(dp(72), dp(72)));
-
-            TextView name = new TextView(MainActivity.this);
-            name.setText(app.name);
-            name.setTextColor(Color.WHITE);
-            name.setGravity(Gravity.CENTER);
-            name.setLines(2);
-            cell.addView(name);
-            return cell;
+            boolean active = position == current;
+            TextView row = text(shown.get(position).name, 22, active ? Color.WHITE : Color.LTGRAY);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(16), dp(10), dp(16), dp(10));
+            row.setSingleLine(true);
+            row.setBackgroundColor(active ? ACCENT : Color.TRANSPARENT);
+            return row;
         }
     };
 }
