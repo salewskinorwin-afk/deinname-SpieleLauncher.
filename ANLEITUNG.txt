@@ -1,0 +1,23 @@
+SPIELE LAUNCHER - APK erzeugen
+
+Weg A: Android Studio (PC)
+1. ZIP entpacken.
+2. Android Studio: "Open" und den Ordner SpieleLauncher wählen.
+3. Gradle-Sync abwarten (fehlende SDK-Teile installieren lassen).
+4. Menü Build > Build APK(s). Falls nach einer Gradle-Version gefragt wird: 8.9.
+5. Die Datei liegt in app/build/outputs/apk/debug/app-debug.apk
+
+Weg B: GitHub (ohne Installation)
+1. Neues Repository anlegen und den INHALT des Ordners hochladen.
+2. Prüfen, ob .github/workflows/build.yml dabei ist (versteckter Ordner).
+   Falls nicht: "Add file" > "Create new file", diesen Pfad eingeben
+   und den Inhalt hineinkopieren.
+3. Tab "Actions" > "APK bauen" > "Run workflow".
+4. Nach dem Lauf unten "SpieleLauncher-APK" herunterladen und entpacken.
+
+Bedienung
+- Oben zwischen Spiele und Emulatoren wechseln.
+- "Hinzufügen": installierte Apps auswählen.
+- Antippen startet, lange drücken entfernt.
+- "APK installieren": APK-Datei auswählen und installieren,
+  danach über "Hinzufügen" in den Launcher aufnehmen.
