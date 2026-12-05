@@ -6,12 +6,16 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
@@ -19,6 +23,7 @@ import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -26,12 +31,20 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final int PICK_APK = 1;
+    private static final int PICK_FOLDER = 2;
+    private static final String ROM_TYPES =
+            "nes|sfc|smc|gb|gbc|gba|nds|3ds|cci|cia|n64|z64|v64|iso|cso|pbp|chd|cue|gcm|rvz|wbfs|gen|md|smd|sms|gg|zip|7z|xci|nsp";
     private static final String[] KEYS = {"spiele", "emulatoren"};
     private static final String[] TITLES = {"Spiele", "Emulatoren"};
 
@@ -43,6 +56,10 @@ public class MainActivity extends Activity {
     private int current = 0;
     private boolean inList = false;
     private ListView list;
+    private String romEmulator;
+    private int romPosition = 0;
+    private GridView romGrid;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private ImageView previewIcon;
     private TextView previewName;
 
@@ -59,6 +76,7 @@ public class MainActivity extends Activity {
             tab = state.getInt("tab");
             inList = state.getBoolean("inList");
             current = state.getInt("current");
+            romEmulator = state.getString("romEmulator");
         }
     }
 
@@ -107,8 +125,12 @@ public class MainActivity extends Activity {
         list.setDivider(null);
         list.setAdapter(adapter);
         list.setOnItemClickListener((p, v, pos, id) -> {
-            if (pos == current) launch(shown.get(pos));
-            else select(pos);
+            if (pos != current) select(pos);
+            else if (tab == 1) {
+                romEmulator = shown.get(pos).pkg;
+                romPosition = 0;
+                showRoms();
+            } else launch(shown.get(pos));
         });
         list.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -138,6 +160,167 @@ public class MainActivity extends Activity {
         refresh();
         list.requestFocus();
         list.setSelection(current);
+    }
+
+    private static class Rom {
+        final String name;
+        final Uri file;
+        Uri cover;
+        Rom(String name, Uri file) { this.name = name; this.file = file; }
+    }
+
+    // Spiele eines Emulators als Cover-Raster
+    private void showRoms() {
+        if (romGrid != null && romGrid.isAttachedToWindow()) romPosition = romGrid.getFirstVisiblePosition();
+        final String pkg = romEmulator;
+        String folder = prefs.getString("ordner_" + pkg, null);
+
+        LinearLayout root = screen();
+        TextView info = text(folder == null
+                ? "Tippe auf \"ROM-Ordner wählen\"."
+                : "Suche Spiele ...", 18, Color.LTGRAY);
+        root.addView(info);
+
+        romGrid = new GridView(this);
+        romGrid.setNumColumns(GridView.AUTO_FIT);
+        romGrid.setColumnWidth(dp(140));
+        romGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        romGrid.setHorizontalSpacing(dp(12));
+        romGrid.setVerticalSpacing(dp(12));
+        root.addView(romGrid, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.addView(button("Zurück", v -> closeRoms()), new LinearLayout.LayoutParams(0, -2, 1));
+        bottom.addView(button("ROM-Ordner wählen", v ->
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER)),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        bottom.addView(button("Emulator öffnen", v -> launch(new App(pkg, pkg))),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(bottom);
+        setContentView(root);
+
+        if (folder == null) return;
+        final GridView target = romGrid;
+        worker.execute(() -> {
+            List<Rom> roms = new ArrayList<>();
+            String error = null;
+            try {
+                roms = scan(Uri.parse(folder));
+            } catch (Exception e) {
+                error = "Ordner nicht lesbar. Bitte neu wählen.";
+            }
+            final List<Rom> found = roms;
+            final String message = error != null ? error
+                    : found.isEmpty() ? "Keine ROMs in diesem Ordner gefunden." : found.size() + " Spiele";
+            runOnUiThread(() -> {
+                info.setText(message);
+                target.setAdapter(romAdapter(found));
+                target.setOnItemClickListener((p, v, pos, id) -> startRom(pkg, found.get(pos)));
+                target.setSelection(romPosition);
+                target.requestFocus();
+            });
+        });
+    }
+
+    private void closeRoms() {
+        romEmulator = null;
+        romGrid = null;
+        showList();
+    }
+
+    // Liest den Ordner und die Unterordner covers, images und media
+    private List<Rom> scan(Uri tree) {
+        List<Rom> roms = new ArrayList<>();
+        Map<String, Uri> covers = new HashMap<>();
+        List<String> folders = new ArrayList<>();
+        folders.add(DocumentsContract.getTreeDocumentId(tree));
+        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE};
+        for (int i = 0; i < folders.size(); i++) {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folders.get(i));
+            try (Cursor c = getContentResolver().query(children, columns, null, null, null)) {
+                while (c != null && c.moveToNext()) {
+                    String id = c.getString(0);
+                    String name = c.getString(1);
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
+                        if (i == 0 && lower.matches("covers|images|media")) folders.add(id);
+                        continue;
+                    }
+                    int dot = name.lastIndexOf('.');
+                    if (dot < 1) continue;
+                    String base = name.substring(0, dot);
+                    String type = lower.substring(dot + 1);
+                    Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                    if (type.matches("png|jpg|jpeg|webp")) covers.put(base.toLowerCase(Locale.ROOT), uri);
+                    else if (i == 0 && type.matches(ROM_TYPES)) roms.add(new Rom(base, uri));
+                }
+            }
+        }
+        for (Rom rom : roms) rom.cover = covers.get(rom.name.toLowerCase(Locale.ROOT));
+        roms.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
+        return roms;
+    }
+
+    private BaseAdapter romAdapter(List<Rom> roms) {
+        return new BaseAdapter() {
+            @Override public int getCount() { return roms.size(); }
+            @Override public Object getItem(int position) { return roms.get(position); }
+            @Override public long getItemId(int position) { return position; }
+
+            @Override
+            public View getView(int position, View old, ViewGroup parent) {
+                Rom rom = roms.get(position);
+                LinearLayout cell = new LinearLayout(MainActivity.this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setPadding(dp(6), dp(6), dp(6), dp(6));
+                cell.setBackgroundColor(Color.rgb(36, 36, 54));
+                ImageView image = new ImageView(MainActivity.this);
+                image.setImageResource(R.drawable.icon);
+                if (rom.cover != null) loadCover(image, rom.cover);
+                cell.addView(image, new LinearLayout.LayoutParams(-1, dp(140)));
+                TextView name = text(rom.name, 14, Color.WHITE);
+                name.setLines(2);
+                cell.addView(name);
+                return cell;
+            }
+        };
+    }
+
+    private void loadCover(ImageView image, Uri uri) {
+        new Thread(() -> {
+            try {
+                Bitmap bitmap = ImageDecoder.decodeBitmap(
+                        ImageDecoder.createSource(getContentResolver(), uri),
+                        (decoder, info, source) -> decoder.setTargetSampleSize(Math.max(1,
+                                Math.max(info.getSize().getWidth(), info.getSize().getHeight()) / 400)));
+                runOnUiThread(() -> image.setImageBitmap(bitmap));
+            } catch (Exception ignored) {
+                // Platzhalter bleibt stehen
+            }
+        }).start();
+    }
+
+    // Übergibt die ROM an den Emulator; nicht jeder Emulator unterstützt das
+    private void startRom(String pkg, Rom rom) {
+        Intent intent = new Intent(Intent.ACTION_VIEW)
+                .setPackage(pkg)
+                .setDataAndType(rom.file, "application/octet-stream")
+                .putExtra("bootPath", rom.file.toString())
+                .putExtra("AutoStartFile", rom.file.toString())
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception first) {
+            try {
+                intent.setData(rom.file);
+                startActivity(intent);
+            } catch (Exception second) {
+                toast("Dieser Emulator nimmt das Spiel nicht direkt an. Bitte dort auswählen.");
+                launch(new App(pkg, pkg));
+            }
+        }
     }
 
     private LinearLayout screen() {
@@ -192,7 +375,8 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (inList) showHome();
+        if (romEmulator != null) closeRoms();
+        else if (inList) showHome();
         else super.onBackPressed();
     }
 
@@ -202,12 +386,14 @@ public class MainActivity extends Activity {
         out.putInt("tab", tab);
         out.putBoolean("inList", inList);
         out.putInt("current", current);
+        out.putString("romEmulator", romEmulator);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (inList) showList();
+        if (romEmulator != null) showRoms();
+        else if (inList) showList();
         else showHome();
     }
 
@@ -318,7 +504,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_APK || result != RESULT_OK || data == null) return;
+        if (result != RESULT_OK || data == null) return;
+        if (request == PICK_FOLDER && romEmulator != null) {
+            getContentResolver().takePersistableUriPermission(data.getData(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            prefs.edit().putString("ordner_" + romEmulator, data.getData().toString()).apply();
+            romPosition = 0;
+            return;
+        }
+        if (request != PICK_APK) return;
         Intent install = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(data.getData(), "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
